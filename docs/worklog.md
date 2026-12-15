@@ -649,3 +649,132 @@ other::---
 `user:agent-test:r-x` 한 줄로 끝나고, 되돌릴 때도 `setfacl -x u:agent-test`로 그 줄만 지우면
 그룹 구성은 손대지 않은 채 원래대로 돌아간다. 그룹이 "역할 묶음"을 표현한다면 접근 제어 목록은
 "그 묶음 안의 예외"를 표현한다고 이해했다.
+
+---
+
+## 7. 요구사항 5 — 환경 변수와 키 파일 구성
+
+### 7.1 환경 변수 4종
+
+| 변수 | 값 | 비고 |
+|---|---|---|
+| `AGENT_HOME` | `/home/agent-admin/agent-app` | 요구사항 4의 기준 디렉토리 |
+| `AGENT_PORT` | `15034` | 방화벽에서 허용한 두 포트 중 하나 |
+| `AGENT_UPLOAD_DIR` | `/home/agent-admin/agent-app/upload_files` | 공용 자료 디렉토리 |
+| `AGENT_KEY_PATH` | `/home/agent-admin/agent-app/api_keys` | **키 파일이 든 디렉토리** |
+
+`AGENT_KEY_PATH`는 `secret.key` 파일이 아니라 그 파일이 들어 있는 **디렉토리**를 가리킨다.
+미션 설명에 파일 경로를 넣으면 애플리케이션이 시작하지 않는다고 되어 있어서 디렉토리로 맞췄다.
+이름만 보면 키 파일 경로로 읽히기 쉬운 자리다.
+
+```
+ych@devbox:~$ P=/home/agent-admin/.agent_env
+ych@devbox:~$ echo "export AGENT_HOME=$AH" | sudo -u agent-admin tee $P
+export AGENT_HOME=/home/agent-admin/agent-app
+ych@devbox:~$ echo "export AGENT_PORT=15034" | sudo -u agent-admin tee -a $P
+export AGENT_PORT=15034
+ych@devbox:~$ echo "export AGENT_UPLOAD_DIR=$AH/upload_files" | sudo -u agent-admin tee -a $P
+export AGENT_UPLOAD_DIR=/home/agent-admin/agent-app/upload_files
+ych@devbox:~$ echo "export AGENT_KEY_PATH=$AH/api_keys" | sudo -u agent-admin tee -a $P
+export AGENT_KEY_PATH=/home/agent-admin/agent-app/api_keys
+```
+
+네 줄을 `~/.agent_env` 한 파일에 모았다. 되돌릴 때 이 파일을 지우고 불러오는 줄만 빼면
+되기 때문에, 프로파일 여기저기에 흩어 두는 것보다 정리가 쉽다.
+
+### 7.2 "새 셸을 열어도 읽히게" — `.bashrc`만으로는 안 됐다
+
+처음에는 `~/.bashrc`에만 불러오는 줄을 넣었다. 그런데 확인해 보니 변수가 없었다.
+
+```
+ych@devbox:~$ sudo -u agent-admin bash -lc 'env | grep AGENT_'
+SUDO_COMMAND=/usr/bin/bash -lc env | grep AGENT_
+```
+
+걸린 것은 `SUDO_COMMAND` 한 줄뿐이다(`grep AGENT_`가 자기 명령줄에 걸렸다). 원인은
+`.bashrc` 맨 앞에 있었다.
+
+```
+ych@devbox:~$ head -5 /home/agent-admin/.bashrc
+# ~/.bashrc: executed by bash(1) for non-login shells.
+# see /usr/share/doc/bash/examples/startup-files (in the package bash-doc)
+# for examples
+
+# If not running interactively, don't do anything
+```
+
+주석 그대로 `.bashrc`는 **대화형 셸**용이고, 비대화형이면 그 아래에서 `return`으로 빠져나간다.
+파일 끝에 넣은 줄은 실행될 기회가 없다. 애플리케이션을 `bash -c`처럼 비대화형으로 실행하면
+변수가 비어 있게 된다.
+
+그래서 로그인 셸이 읽는 `~/.profile`에도 같은 줄을 넣었다.
+
+```
+ych@devbox:~$ echo ". ~/.agent_env" | sudo -u agent-admin tee -a /home/agent-admin/.profile
+. ~/.agent_env
+ych@devbox:~$ sudo -u agent-admin cat /home/agent-admin/.agent_env
+export AGENT_HOME=/home/agent-admin/agent-app
+export AGENT_PORT=15034
+export AGENT_UPLOAD_DIR=/home/agent-admin/agent-app/upload_files
+export AGENT_KEY_PATH=/home/agent-admin/agent-app/api_keys
+ych@devbox:~$ sudo -u agent-admin bash -lc 'env | grep ^AGENT_'
+AGENT_UPLOAD_DIR=/home/agent-admin/agent-app/upload_files
+AGENT_PORT=15034
+AGENT_KEY_PATH=/home/agent-admin/agent-app/api_keys
+AGENT_HOME=/home/agent-admin/agent-app
+ych@devbox:~$ sudo -u agent-admin bash -ic 'env | grep ^AGENT_'
+AGENT_UPLOAD_DIR=/home/agent-admin/agent-app/upload_files
+AGENT_PORT=15034
+AGENT_KEY_PATH=/home/agent-admin/agent-app/api_keys
+AGENT_HOME=/home/agent-admin/agent-app
+```
+
+`-lc`(로그인 셸)와 `-ic`(대화형 셸) 양쪽에서 네 개가 모두 보인다. 두 경로를 다 거는 이유는
+셸이 어떤 설정 파일을 읽는지가 셸의 종류마다 다르기 때문이다. SSH로 접속하면 로그인 셸이라
+`.profile`을, 접속한 뒤 `bash`를 한 번 더 치면 대화형 비로그인 셸이라 `.bashrc`를 읽는다.
+`grep`을 `^AGENT_`로 바꾼 것은 위에서 `SUDO_COMMAND`가 섞여 나왔기 때문이다.
+
+### 7.3 키 파일
+
+키 값이 화면과 기록에 남지 않도록 `read -rs`로 입력받아 파일에 썼다. `-s`는 입력을
+에코하지 않는 옵션이라, `sudo` 암호를 칠 때와 마찬가지로 세션 로그에 값이 남지 않는다.
+
+```
+ych@devbox:~$ read -rs KEY
+ych@devbox:~$ printf '%s\n' "$KEY" | sudo tee $AH/api_keys/secret.key > /dev/null
+ych@devbox:~$ unset KEY
+ych@devbox:~$ sudo chown agent-admin:agent-core $AH/api_keys/secret.key
+ych@devbox:~$ sudo chmod 0640 $AH/api_keys/secret.key
+ych@devbox:~$ sudo ls -l $AH/api_keys/secret.key
+-rw-r----- 1 agent-admin agent-core 19 Dec 15 21:58 /home/agent-admin/agent-app/api_keys/secret.key
+ych@devbox:~$ sudo wc -lc $AH/api_keys/secret.key
+ 1 19 /home/agent-admin/agent-app/api_keys/secret.key
+```
+
+`read` 다음 줄에 값을 쳤는데 로그에는 명령만 남고 값은 보이지 않는다. 파일이 한 줄
+19바이트라는 것만 `wc -lc`로 확인했다(값을 찍지 않고 "한 줄 들어갔다"를 보는 방법이다).
+`tee`의 출력도 `> /dev/null`로 버려 화면에 내용이 뜨지 않게 했다.
+
+권한은 `0640`이다. 소유자는 읽고 쓰고, `agent-core` 그룹은 읽기만, 나머지는 없음.
+애플리케이션은 키를 읽기만 하면 되므로 그룹에 쓰기를 줄 이유가 없다.
+
+### 7.4 키 파일 접근 확인
+
+```
+ych@devbox:~$ sudo -u agent-test cat $AH/api_keys/secret.key
+cat: /home/agent-admin/agent-app/api_keys/secret.key: Permission denied
+ych@devbox:~$ sudo -u agent-dev wc -c $AH/api_keys/secret.key
+19 /home/agent-admin/agent-app/api_keys/secret.key
+ych@devbox:~$ sudo -u agent-admin test -r $AH/api_keys/secret.key && echo "agent-admin 읽기 가능"
+agent-admin 읽기 가능
+```
+
+핵심 그룹이 아닌 `agent-test`는 거부되고, 핵심 그룹인 `agent-dev`와 `agent-admin`은 읽을 수
+있다. `agent-dev` 쪽은 `cat` 대신 `wc -c`를 썼다. 읽을 수 있다는 것만 확인하면 되고
+내용을 화면에 뿌릴 이유가 없기 때문이다. `agent-admin`은 아예 `test -r`로 읽기 권한
+여부만 물었다.
+
+여기서 거부가 두 겹이라는 점도 알아 둘 만하다. `agent-test`는 `api_keys` 디렉토리를 통과할
+권한부터 없고(디렉토리가 `2770`, 그룹은 `agent-core`), 설령 통과하더라도 파일 자체가
+`0640`에 그룹이 `agent-core`라 막힌다. 디렉토리와 파일 어느 한쪽만 조여도 뚫리지 않지만,
+둘 다 조여 두면 디렉토리 권한을 실수로 푼 날에도 파일이 버틴다.
