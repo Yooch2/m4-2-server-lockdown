@@ -375,3 +375,102 @@ port 22     응답 없음 - 5초 타임아웃 (패킷이 버려짐) (5초)
 
 **즉시 거절되는 것과 응답 없이 멈추는 것의 차이가 차단의 증거다.** 특히 22번이 타임아웃인 것은
 원래 열려 있던 SSH 포트가 지금은 막혔다는 뜻이다. 포트를 옮기고 방화벽을 켠 결과가 여기서 보인다.
+
+---
+
+## 5. 요구사항 3 — 역할 계정과 그룹 구성
+
+### 5.1 계정 3개와 그룹 2개
+
+만들기 전에 먼저 없다는 것을 확인했다. 되돌릴 때 "원래 없었다"가 기준선이 된다.
+
+```
+ych@devbox:~$ id agent-admin
+id: 'agent-admin': no such user
+ych@devbox:~$ getent group agent-common agent-core
+ych@devbox:~$ sudo groupadd agent-common
+ych@devbox:~$ sudo groupadd agent-core
+ych@devbox:~$ sudo useradd -m -s /bin/bash -G agent-common,agent-core agent-admin
+ych@devbox:~$ sudo useradd -m -s /bin/bash -G agent-common,agent-core agent-dev
+ych@devbox:~$ sudo useradd -m -s /bin/bash -G agent-common agent-test
+ych@devbox:~$ id agent-admin
+uid=1003(agent-admin) gid=1006(agent-admin) groups=1006(agent-admin),1004(agent-common),1005(agent-core)
+ych@devbox:~$ id agent-dev
+uid=1004(agent-dev) gid=1007(agent-dev) groups=1007(agent-dev),1004(agent-common),1005(agent-core)
+ych@devbox:~$ id agent-test
+uid=1005(agent-test) gid=1008(agent-test) groups=1008(agent-test),1004(agent-common)
+ych@devbox:~$ getent group agent-common agent-core
+agent-common:x:1004:agent-admin,agent-dev,agent-test
+agent-core:x:1005:agent-admin,agent-dev
+```
+
+세 계정의 소속은 이렇게 갈린다.
+
+| 계정 | 역할 | `agent-common` (공용) | `agent-core` (핵심) |
+|---|---|---|---|
+| `agent-admin` | 관리자 | O | **O** |
+| `agent-dev` | 개발자 | O | O |
+| `agent-test` | 테스터 | O | X |
+
+`id agent-admin` 출력의 `1005(agent-core)`가 **관리자가 핵심 그룹에 속한다**는 확인이다.
+반대로 `id agent-test`에는 `agent-core`가 없다. 이 한 칸 차이가 뒤에서 키 파일과 로그
+디렉토리의 접근 여부를 가른다.
+
+`-G`로 넣은 것은 보조 그룹이다. `useradd`는 계정 이름과 같은 기본 그룹을 따로 만들고
+(`gid=1006(agent-admin)`), 거기에 보조 그룹을 더하는 식이다. 그래서 `groups=`에 세 개가 보인다.
+
+실습에 쓰는 내 계정 `ych`는 이 두 그룹 어디에도 넣지 않았다. 역할별 권한이 제대로 갈렸는지
+확인하려면 확인하는 쪽이 그 권한을 갖고 있으면 안 되기 때문이다.
+
+### 5.2 sudoers 규칙 한 줄
+
+`agent-admin`이 암호 없이 `sudo ufw status`만 쓸 수 있게 했다.
+
+```
+ych@devbox:~$ RULE='agent-admin ALL=(root) NOPASSWD: /usr/sbin/ufw status'
+ych@devbox:~$ echo "$RULE" | sudo tee /etc/sudoers.d/agent-admin
+agent-admin ALL=(root) NOPASSWD: /usr/sbin/ufw status
+ych@devbox:~$ sudo chmod 0440 /etc/sudoers.d/agent-admin
+ych@devbox:~$ ls -l /etc/sudoers.d/agent-admin
+-r--r----- 1 root root 54 Dec 15 21:50 /etc/sudoers.d/agent-admin
+ych@devbox:~$ sudo visudo -cf /etc/sudoers.d/agent-admin
+/etc/sudoers.d/agent-admin: parsed OK
+ych@devbox:~$ sudo visudo -cf /etc/sudoers
+/etc/sudoers: parsed OK
+/etc/sudoers.d/README: parsed OK
+/etc/sudoers.d/agent-admin: parsed OK
+```
+
+`/etc/sudoers`를 직접 고치지 않고 `/etc/sudoers.d/` 아래 파일로 분리한 이유는 되돌리기 때문이다.
+이 파일 하나만 지우면 원래대로 돌아가고, 문법이 깨져도 원본 `sudoers`는 멀쩡하다.
+`sudoers` 문법이 깨지면 `sudo` 자체가 동작하지 않아서, 암호를 알아도 관리자 권한을 쓸 수 없는
+상태가 된다. 그래서 `visudo -cf`로 **재시작 없이 문법만** 검사하는 단계를 반드시 거친다.
+`-cf /etc/sudoers`로 검사하면 `sudoers.d` 아래 파일까지 한 번에 훑어 준다.
+
+### 5.3 규칙이 좁게 걸렸는지 확인
+
+```
+ych@devbox:~$ sudo -u agent-admin sudo -n ufw status
+Status: active
+
+To                         Action      From
+--                         ------      ----
+20022/tcp                  ALLOW       Anywhere
+15034/tcp                  ALLOW       Anywhere
+20022/tcp (v6)             ALLOW       Anywhere (v6)
+15034/tcp (v6)             ALLOW       Anywhere (v6)
+
+ych@devbox:~$ sudo -u agent-admin sudo -n ufw status verbose
+sudo: a password is required
+ych@devbox:~$ sudo -u agent-admin sudo -n ufw disable
+sudo: a password is required
+```
+
+`-n`은 "암호를 물어야 하면 묻지 말고 그냥 실패하라"는 옵션이라, 암호 없이 통과했는지를
+그대로 보여준다. `ufw status`는 출력이 나왔고 `status verbose`와 `disable`은
+`a password is required`로 막혔다.
+
+`verbose`까지 막히는 것은 규칙에 명령과 인자를 `/usr/sbin/ufw status`로 **붙여서** 적었기
+때문이다. 인자가 하나라도 다르면 다른 명령으로 본다. `agent-admin ALL=(root) NOPASSWD: /usr/sbin/ufw`
+처럼 명령만 적었다면 `ufw disable`도 `ufw reset`도 암호 없이 됐을 것이다. 방화벽을 **읽기만**
+허용하려던 의도와 달라진다.
