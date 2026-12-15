@@ -117,3 +117,129 @@ $ docker exec -u ych -it codyssey-linux bash
 `sudoers`를 고칠 때도 같은 이유로 `/etc/sudoers`를 직접 편집하지 않고 `/etc/sudoers.d/` 아래
 파일로 분리한 뒤 `visudo -cf`로 검사한다. 문법이 깨진 `sudoers`는 `sudo` 자체를 못 쓰게 만들어
 복구가 어렵다.
+
+---
+
+## 3. 요구사항 1 — SSH 접속 보안
+
+접속 포트를 20022로 바꾸고 root 원격 로그인을 막았다. 아래 출력은 전부 실제 세션 로그이며,
+`ssh` 접속 직후 나오는 배너 11줄만 `[접속 배너 생략]`으로 줄였다.
+
+### 3.1 변경 전 백업과 sshd 기동
+
+포트를 바꾸기 전에 설정 파일을 먼저 복사해 두었다. 되돌릴 파일이 없으면 문법이 깨졌을 때
+손으로 다시 쓰는 수밖에 없다.
+
+```
+ych@devbox:~$ sudo cp -p /etc/ssh/sshd_config /etc/ssh/sshd_config.bak.20261216
+ych@devbox:~$ ls -l /etc/ssh/sshd_config /etc/ssh/sshd_config.bak.20261216
+-rw-r--r-- 1 root root 3254 Oct  8 17:31 /etc/ssh/sshd_config
+-rw-r--r-- 1 root root 3254 Oct  8 17:31 /etc/ssh/sshd_config.bak.20261216
+ych@devbox:~$ sudo sshd -T | grep -E "^port|^permitrootlogin"
+Missing privilege separation directory: /run/sshd
+ych@devbox:~$ sudo mkdir -p /run/sshd
+ych@devbox:~$ sudo /usr/sbin/sshd
+ych@devbox:~$ pgrep -a sshd
+3971 sshd: /usr/sbin/sshd [listener] 0 of 10-100 startups
+ych@devbox:~$ ss -tlnH
+LISTEN          0        128             0.0.0.0:22          0.0.0.0:*
+LISTEN          0        128                [::]:22             [::]:*
+```
+
+`sshd -T`가 `Missing privilege separation directory: /run/sshd`로 먼저 걸렸다. 컨테이너는
+`/run` 아래가 비어 있는 상태로 시작하기 때문에 이 디렉토리를 직접 만들어야 sshd가 뜬다.
+순서를 바꿔 `mkdir` 먼저 하고 나서 sshd를 띄웠다.
+
+### 3.2 접속을 유지한 채 포트 바꾸기
+
+여기가 이 요구사항의 핵심이다. 22번으로 접속 하나를 열어 두고(`/dev/pts/1`), **그 접속 안에서**
+포트를 바꾼 뒤, 그 접속이 살아 있는 상태에서 20022로 새 접속(`/dev/pts/2`)을 만들었다.
+
+```
+ych@devbox:~$ ssh ych@localhost
+ych@localhost's password:
+[접속 배너 생략]
+Last login: Tue Dec 15 21:45:13 2026 from ::1
+ych@devbox:~$ tty
+/dev/pts/1
+ych@devbox:~$ sudo -v
+[sudo] password for ych:
+ych@devbox:~$ sudo sed -i 's/^#Port 22$/Port 20022/' /etc/ssh/sshd_config
+ych@devbox:~$ sudo sed -i 's/^#PermitRootLogin prohibit-password$/PermitRootLogin no/' /etc/ssh/sshd_config
+ych@devbox:~$ grep -nE "^(Port|PermitRootLogin)" /etc/ssh/sshd_config
+14:Port 20022
+33:PermitRootLogin no
+ych@devbox:~$ sudo sshd -t && echo "문법 검사 통과"
+문법 검사 통과
+ych@devbox:~$ cat /run/sshd.pid
+3971
+ych@devbox:~$ sudo kill $(cat /run/sshd.pid)
+ych@devbox:~$ sudo /usr/sbin/sshd
+ych@devbox:~$ ss -tlnH
+LISTEN          0        128           0.0.0.0:20022        0.0.0.0:*
+LISTEN          0        128              [::]:20022           [::]:*
+ych@devbox:~$ echo "22번으로 열어 둔 이 접속은 아직 살아 있다"
+22번으로 열어 둔 이 접속은 아직 살아 있다
+ych@devbox:~$ ssh -p 20022 ych@localhost
+ych@localhost's password:
+[접속 배너 생략]
+Last login: Tue Dec 15 21:45:56 2026 from ::1
+ych@devbox:~$ tty
+/dev/pts/2
+ych@devbox:~$ echo "새 포트 20022 로 접속 성공"
+새 포트 20022 로 접속 성공
+ych@devbox:~$ exit
+logout
+Connection to localhost closed.
+ych@devbox:~$ exit
+logout
+Connection to localhost closed.
+```
+
+`pkill sshd`가 아니라 `kill $(cat /run/sshd.pid)`를 쓴 이유가 여기 있다. `pkill sshd`는 이름이
+맞는 프로세스를 전부 죽이기 때문에 접속 중인 세션까지 끊긴다. pid 파일에 적힌 것은 포트를
+듣고 있는 **리스너 하나**뿐이라, 그것만 교체하면 이미 맺어진 연결은 그대로 남는다. 위 로그에서
+`kill` 다음 줄의 명령이 계속 실행되는 것이 그 증거다(`/dev/pts/1` 세션이 끊기지 않았다).
+
+새 접속이 성공한 뒤에야 두 접속을 차례로 닫았다. 만약 `/dev/pts/2` 접속이 실패했다면
+아직 살아 있는 `/dev/pts/1`에서 백업 파일로 되돌릴 수 있었다.
+
+### 3.3 설정 값과 리슨 상태 확인
+
+설정 파일에 적힌 값(`sshd -T`)과 실제로 커널이 듣고 있는 포트(`ss`)는 다를 수 있다.
+설정만 고치고 sshd를 다시 띄우지 않으면 파일에는 20022가 적혀 있어도 실제로는 22번이 열려 있다.
+그래서 둘을 따로 확인했다.
+
+```
+ych@devbox:~$ sudo sshd -T | grep -E "^port|^permitrootlogin"
+port 20022
+permitrootlogin no
+ych@devbox:~$ ss -tlnH | grep 20022
+LISTEN 0      128    0.0.0.0:20022 0.0.0.0:*
+LISTEN 0      128       [::]:20022    [::]:*
+```
+
+### 3.4 root 원격 로그인 차단 확인
+
+```
+ych@devbox:~$ ssh -p 20022 -o PreferredAuthentications=password -o NumberOfPasswordPrompts=1 root@localhost
+root@localhost's password:
+root@localhost: Permission denied (publickey,password).
+ych@devbox:~$ echo "root 원격 로그인 시도 종료 코드: $?"
+root 원격 로그인 시도 종료 코드: 255
+```
+
+암호 프롬프트는 뜨지만 어떤 암호를 넣어도 통과하지 못한다. `PermitRootLogin no`는 인증을
+맞고 틀리고 이전에 root라는 계정 이름 자체를 거부하기 때문이다.
+
+### 3.5 root를 막는 이유
+
+`root`는 어느 리눅스 서버에나 **반드시 있고 이름이 똑같은** 계정이다. 공격하는 쪽에서 보면
+계정 이름을 맞힐 필요가 없어 암호만 맞히면 된다. 그래서 무차별 대입 공격은 거의 항상
+`root`를 먼저 노린다. root 로그인을 막아 두면 공격자는 "계정 이름 + 암호"를 둘 다 맞혀야 하고,
+서버에 있는 일반 계정 이름은 밖에서 알기 어렵다.
+
+포트를 22에서 옮기는 것도 같은 맥락이다. 22번은 전 세계 어디서나 SSH가 열려 있는 번호라
+인터넷을 훑는 자동화 스캐너의 기본 표적이다. 포트를 옮긴다고 공격이 불가능해지는 것은 아니지만
+(포트 스캔으로 찾을 수 있다) 아무 포트나 두드리는 대량 시도는 걸러진다. 둘 다 "공격을 막는"
+장치라기보다 **공격 시도 자체를 줄여 로그에서 진짜 이상 신호를 보기 쉽게 만드는** 장치에 가깝다.
