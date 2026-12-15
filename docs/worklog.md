@@ -474,3 +474,178 @@ sudo: a password is required
 때문이다. 인자가 하나라도 다르면 다른 명령으로 본다. `agent-admin ALL=(root) NOPASSWD: /usr/sbin/ufw`
 처럼 명령만 적었다면 `ufw disable`도 `ufw reset`도 암호 없이 됐을 것이다. 방화벽을 **읽기만**
 허용하려던 의도와 달라진다.
+
+---
+
+## 6. 요구사항 4 — 디렉토리 권한 분리
+
+기준 디렉토리는 `/home/agent-admin/agent-app`으로 정했다. 애플리케이션을 `agent-admin`
+계정으로 실행하므로 그 계정의 홈 아래에 두는 쪽이 자연스럽다. 이 경로가 요구사항 5의
+`AGENT_HOME` 값이 된다.
+
+### 6.1 디렉토리 생성과 권한 부여
+
+```
+ych@devbox:~$ AH=/home/agent-admin/agent-app
+ych@devbox:~$ ls -ld /home/agent-admin
+drwxr-x--- 2 agent-admin agent-admin 4096 Dec 15 21:49 /home/agent-admin
+ych@devbox:~$ sudo mkdir -p $AH/upload_files $AH/api_keys /var/log/agent-app
+ych@devbox:~$ sudo chown agent-admin:agent-common $AH $AH/upload_files
+ych@devbox:~$ sudo chown agent-admin:agent-core $AH/api_keys /var/log/agent-app
+ych@devbox:~$ sudo chmod 0750 $AH
+ych@devbox:~$ sudo chmod 2770 $AH/upload_files $AH/api_keys /var/log/agent-app
+ych@devbox:~$ sudo chmod 0751 /home/agent-admin
+ych@devbox:~$ ls -ld /home/agent-admin $AH
+drwxr-x--x 3 agent-admin agent-admin  4096 Dec 15 21:53 /home/agent-admin
+drwxr-x--- 4 agent-admin agent-common 4096 Dec 15 21:53 /home/agent-admin/agent-app
+ych@devbox:~$ ls -ld $AH/upload_files $AH/api_keys /var/log/agent-app
+ls: cannot access '/home/agent-admin/agent-app/upload_files': Permission denied
+ls: cannot access '/home/agent-admin/agent-app/api_keys': Permission denied
+drwxrws--- 2 agent-admin agent-core 4096 Dec 15 21:53 /var/log/agent-app
+```
+
+마지막 두 줄의 `Permission denied`는 실패가 아니라 **의도한 결과다.** 내 실습 계정 `ych`는
+`agent-common`에도 `agent-core`에도 속하지 않는데, `agent-app`이 `0750`
+(`drwxr-x---`, 그룹은 `agent-common`)이라 통과 권한이 없다. 역할 밖의 계정은 디렉토리 안을
+들여다볼 수조차 없다는 확인이다. 이후 상태 확인은 `sudo ls -ld`로 했다.
+
+### 6.2 홈 디렉토리를 0751로 연 이유
+
+`useradd -m`이 만든 홈은 `drwxr-x---`(0750)이다. 소유자와 `agent-admin` 그룹만 통과할 수
+있으므로, 이대로 두면 `agent-dev`와 `agent-test`는 `/home/agent-admin`을 통과하지 못해
+그 아래 `upload_files`에 닿지 못한다. **경로는 맨 앞 디렉토리부터 차례로 `x`가 있어야
+지나갈 수 있고**, 중간 한 칸만 막혀도 목적지 권한은 볼 기회조차 없다.
+
+그래서 `0751`로 바꿨다. 끝자리 `1`은 "기타 사용자에게 통과(`x`)만 주고 읽기(`r`)는 주지
+않는다"는 뜻이다. 통과는 되지만 `ls /home/agent-admin`으로 목록을 뽑을 수는 없으므로,
+아래에 무엇이 있는지 이름을 아는 쪽만 지나갈 수 있다. `0755`로 열면 홈 안의 파일 이름이 모두
+보이므로 필요 이상이다. 더 좁히려면 홈의 그룹을 `agent-common`으로 바꾸고 `0750`으로 두는
+방법도 있는데, 그러면 계정의 홈 소유 그룹이 역할 그룹으로 바뀌어 홈의 성격이 모호해져서
+통과 권한만 여는 쪽을 택했다.
+
+### 6.3 세 디렉토리의 권한 구분
+
+```
+ych@devbox:~$ sudo ls -ld $AH/upload_files $AH/api_keys
+drwxrws--- 2 agent-admin agent-core   4096 Dec 15 21:53 /home/agent-admin/agent-app/api_keys
+drwxrws--- 2 agent-admin agent-common 4096 Dec 15 21:53 /home/agent-admin/agent-app/upload_files
+```
+
+| 디렉토리 | 소유자:그룹 | 권한 | 누가 쓸 수 있나 |
+|---|---|---|---|
+| `agent-app` (기준) | `agent-admin:agent-common` | `0750` | 통과·목록만. 세 역할 모두 통과 |
+| `upload_files` | `agent-admin:agent-common` | `2770` | 세 역할 모두 (단 `agent-test`는 접근 제어 목록으로 읽기만) |
+| `api_keys` | `agent-admin:agent-core` | `2770` | `agent-admin`, `agent-dev` |
+| `/var/log/agent-app` | `agent-admin:agent-core` | `2770` | `agent-admin`, `agent-dev` |
+
+권한의 맨 앞 `2`는 setgid다. `ls`에 `drwxrws---`처럼 그룹 자리에 `s`로 보인다. 이걸 붙이면
+그 디렉토리 안에 새로 생기는 파일의 그룹이 **만든 사람의 기본 그룹이 아니라 디렉토리의 그룹**이
+된다. 안 붙이면 `agent-dev`가 올린 파일은 그룹이 `agent-dev`가 되어서, 같은 공용 디렉토리에
+있어도 `agent-admin`이 그룹 권한으로 손대지 못한다. 공용 디렉토리에는 사실상 필수다.
+
+`other`를 `---`로 비운 이유는 역할 그룹 밖의 계정(내 실습 계정 `ych`를 포함해)에 아무것도
+주지 않기 위해서다.
+
+### 6.4 접근 제어 목록으로 테스터만 읽기 전용
+
+```
+ych@devbox:~$ sudo getfacl $AH/upload_files
+getfacl: Removing leading '/' from absolute path names
+# file: home/agent-admin/agent-app/upload_files
+# owner: agent-admin
+# group: agent-common
+# flags: -s-
+user::rwx
+group::rwx
+other::---
+
+ych@devbox:~$ sudo setfacl -m u:agent-test:r-x $AH/upload_files
+ych@devbox:~$ sudo setfacl -m d:u:agent-test:r-x $AH/upload_files
+ych@devbox:~$ sudo getfacl $AH/upload_files
+getfacl: Removing leading '/' from absolute path names
+# file: home/agent-admin/agent-app/upload_files
+# owner: agent-admin
+# group: agent-common
+# flags: -s-
+user::rwx
+user:agent-test:r-x
+group::rwx
+mask::rwx
+other::---
+default:user::rwx
+default:user:agent-test:r-x
+default:group::rwx
+default:mask::rwx
+default:other::---
+
+ych@devbox:~$ sudo ls -ld $AH/upload_files
+drwxrws---+ 2 agent-admin agent-common 4096 Dec 15 21:53 /home/agent-admin/agent-app/upload_files
+```
+
+설정 후 `ls -ld`의 권한 끝에 `+`가 붙었다. 접근 제어 목록이 걸린 디렉토리라는 표시다.
+`ls -l`만 봐서는 `+` 하나뿐이고 내용은 모르기 때문에, 확인에는 `getfacl`을 써야 한다.
+
+두 번째 `setfacl`에 붙인 `d:`가 기본(default) 항목이다. 첫 줄만 넣으면 **지금 있는 디렉토리**에만
+적용되고, 그 안에 나중에 생기는 파일에는 이어지지 않는다. `d:`로 넣어 두면 새로 만들어지는
+파일이 그 항목을 물려받는다. 아래 6.5의 마지막 출력이 그 증거다.
+
+### 6.5 역할별 접근 확인
+
+```
+ych@devbox:/$ sudo -u agent-dev ls -l $AH/upload_files
+total 0
+ych@devbox:/$ sudo -u agent-dev touch $AH/upload_files/dev-note.txt
+ych@devbox:/$ sudo -u agent-test ls -l $AH/upload_files
+total 0
+-rw-rw----+ 1 agent-dev agent-common 0 Dec 15 21:55 dev-note.txt
+ych@devbox:/$ sudo -u agent-test touch $AH/upload_files/test-note.txt
+touch: cannot touch '/home/agent-admin/agent-app/upload_files/test-note.txt': Permission denied
+ych@devbox:/$ sudo -u agent-test ls -l $AH/api_keys
+ls: cannot open directory '/home/agent-admin/agent-app/api_keys': Permission denied
+ych@devbox:/$ sudo -u agent-test ls -l /var/log/agent-app
+ls: cannot open directory '/var/log/agent-app': Permission denied
+ych@devbox:/$ sudo -u agent-dev ls -l /var/log/agent-app
+total 0
+ych@devbox:/$ sudo -u agent-dev touch /var/log/agent-app/dev.log
+ych@devbox:/$ sudo getfacl --omit-header $AH/upload_files/dev-note.txt
+getfacl: Removing leading '/' from absolute path names
+user::rw-
+user:agent-test:r-x		#effective:r--
+group::rwx			#effective:rw-
+mask::rw-
+other::---
+```
+
+정리하면 이렇다.
+
+| 계정 | `upload_files` 읽기 | `upload_files` 쓰기 | `api_keys` | `/var/log/agent-app` |
+|---|---|---|---|---|
+| `agent-dev` (핵심 그룹) | O | O | O | O |
+| `agent-test` (공용 그룹만) | O | **X** | **X** | **X** |
+
+`dev-note.txt`는 `agent-dev`가 만든 파일인데 그룹이 `agent-common`이다(setgid가 한 일).
+권한 끝의 `+`와 `getfacl` 출력을 보면 **내가 이 파일에는 아무 설정도 하지 않았는데**
+`user:agent-test:r-x` 항목이 들어 있다. 디렉토리에 걸어 둔 기본 항목이 따라붙은 것이다.
+`#effective:r--`는 파일의 mask가 `rw-`라서 실제로 유효한 권한은 읽기뿐이라는 표시다
+(파일에 실행 권한은 어차피 필요 없다).
+
+### 6.6 그룹 권한만으로 `agent-test`를 떼어낼 수 없는 이유
+
+디렉토리 하나에 붙일 수 있는 소유권은 **사용자 한 명, 그룹 하나, 나머지 전부** 세 칸뿐이다.
+`upload_files`는 공용 자료 디렉토리라 세 역할이 모두 들어와야 하므로 그룹 칸은
+`agent-common`이고 권한은 `rwx`여야 한다. 그런데 `agent-test`도 그 그룹의 구성원이라
+같은 `rwx`를 그대로 받는다. 세 칸 안에서는 "그룹 구성원이지만 이 한 명만 읽기"를 표현할 자리가
+없다.
+
+그룹만으로 해결하려면 이런 식인데 둘 다 문제가 있다.
+
+1. **`agent-test`를 `agent-common`에서 뺀다** — 미션이 요구한 "세 계정을 모두 공용 그룹에 넣는다"를
+   어기게 되고, 읽기 권한은 `other` 칸으로 줘야 해서 역할 밖 계정에까지 열린다.
+2. **쓰기용 그룹을 하나 더 만든다**(`agent-admin`과 `agent-dev`만 넣어서) — 동작은 하지만
+   "쓸 수 있는 사람 조합"이 바뀔 때마다 그룹을 새로 만들어야 한다. 계정 하나를 예외로 두려고
+   그룹 구조 전체를 바꾸는 셈이다.
+
+접근 제어 목록은 **기존 소유권·그룹 구조를 그대로 둔 채 계정 하나에 대한 예외만 덧붙인다.**
+`user:agent-test:r-x` 한 줄로 끝나고, 되돌릴 때도 `setfacl -x u:agent-test`로 그 줄만 지우면
+그룹 구성은 손대지 않은 채 원래대로 돌아간다. 그룹이 "역할 묶음"을 표현한다면 접근 제어 목록은
+"그 묶음 안의 예외"를 표현한다고 이해했다.
