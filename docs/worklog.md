@@ -243,3 +243,135 @@ root 원격 로그인 시도 종료 코드: 255
 인터넷을 훑는 자동화 스캐너의 기본 표적이다. 포트를 옮긴다고 공격이 불가능해지는 것은 아니지만
 (포트 스캔으로 찾을 수 있다) 아무 포트나 두드리는 대량 시도는 걸러진다. 둘 다 "공격을 막는"
 장치라기보다 **공격 시도 자체를 줄여 로그에서 진짜 이상 신호를 보기 쉽게 만드는** 장치에 가깝다.
+
+---
+
+## 4. 요구사항 2 — 방화벽 정책 구성
+
+### 4.1 방화벽 도구로 UFW를 고른 이유
+
+UFW를 골랐다. 이유는 세 가지다.
+
+**첫째, 실습 환경이 컨테이너라서 firewalld는 애초에 뜨지 않는다.** firewalld는 데몬으로 돌면서
+D-Bus를 통해 명령을 받는 구조이고, 그 데몬은 systemd가 띄운다. 이 컨테이너는 PID 1이
+systemd가 아니라 `tail -f /dev/null`이라 `systemctl`이 동작하지 않는다. 규칙을 넣을 수단
+자체가 없는 도구를 고를 수는 없었다.
+
+**둘째, 이번에 필요한 정책이 "포트 두 개만 열기"로 아주 단순하다.** UFW는 `ufw allow 20022/tcp`
+한 줄이 규칙 하나에 그대로 대응한다. firewalld는 zone(public, internal 등)에 인터페이스를
+묶고 그 zone에 서비스나 포트를 넣는 구조라, 인터페이스가 하나뿐이고 규칙이 둘뿐인 이 서버에서는
+개념이 하나 더 얹히는 셈이다.
+
+**셋째, 되돌리기가 대칭이다.** 넣은 명령이 `ufw allow 20022/tcp`이면 빼는 명령은
+`ufw delete allow 20022/tcp`다. 되돌리기 절차를 미리 적어 둬야 하는 이번 과제에서는
+"넣은 명령 앞에 delete를 붙이면 된다"는 단순함이 그대로 안전장치가 된다.
+
+미션 지침대로 고르지 않은 firewalld는 설치하지 않았다. 따라서 firewalld가 이 환경에서
+정말 안 서는지는 직접 확인한 것이 아니라 구조상 그렇다고 판단한 것이다.
+
+### 4.2 규칙을 먼저 넣고 나서 켜기
+
+순서가 중요하다. 기본 정책이 `deny (incoming)`인 방화벽을 **먼저 켜면** 그 순간 쓰고 있던
+접속까지 끊긴다. 그래서 비활성 상태에서 허용 규칙 두 개를 먼저 넣었다.
+
+```
+ych@devbox:~$ sudo ufw status
+Status: inactive
+ych@devbox:~$ sudo ufw status numbered
+Status: inactive
+ych@devbox:~$ sudo ufw allow 20022/tcp
+Rules updated
+Rules updated (v6)
+ych@devbox:~$ sudo ufw allow 15034/tcp
+Rules updated
+Rules updated (v6)
+ych@devbox:~$ sudo ufw status numbered
+Status: inactive
+```
+
+비활성 상태에서는 `status`가 규칙 목록을 보여주지 않고 `Status: inactive`만 찍는다.
+규칙이 들어갔는지는 켠 다음에 확인했다.
+
+### 4.3 활성화와 허용 포트 확인
+
+```
+ych@devbox:~$ sudo ufw enable
+Firewall is active and enabled on system startup
+ych@devbox:~$ y
+bash: y: command not found
+ych@devbox:~$ sudo ufw status verbose
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), deny (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+20022/tcp                  ALLOW IN    Anywhere
+15034/tcp                  ALLOW IN    Anywhere
+20022/tcp (v6)             ALLOW IN    Anywhere (v6)
+15034/tcp (v6)             ALLOW IN    Anywhere (v6)
+```
+
+중간의 `y`는 내 실수다. `ufw enable`이 "기존 ssh 접속이 끊길 수 있다"는 확인 질문을 할 줄 알고
+`y`를 미리 보냈는데, 입력이 터미널이 아닐 때는 묻지 않고 바로 켜져서 `y`가 명령으로 해석됐다.
+설정에는 영향이 없다.
+
+허용 항목은 네 줄이지만 **포트 기준으로는 20022/tcp와 15034/tcp 둘뿐**이다. `(v6)`가 붙은
+두 줄은 같은 포트의 IPv6 규칙이라 UFW가 자동으로 함께 만든 것이다. 기본 정책은
+`deny (incoming)`이므로 이 둘 말고 들어오는 접속은 전부 막힌다.
+
+### 4.4 규칙이 커널에 실제로 들어갔는지
+
+`ufw status`는 UFW가 자기 설정 파일을 읽어 보여주는 것이라, 규칙이 실제 커널에 적용됐는지는
+한 겹 더 봐야 한다.
+
+```
+ych@devbox:~$ sudo iptables -S ufw-user-input
+-N ufw-user-input
+-A ufw-user-input -p tcp -m tcp --dport 20022 -j ACCEPT
+-A ufw-user-input -p tcp -m tcp --dport 15034 -j ACCEPT
+```
+
+컨테이너를 만들 때 `--cap-add NET_ADMIN`을 준 것이 여기서 필요하다. 이 권한이 없으면
+`ufw enable`이 `Status: active`라고는 찍어도 iptables 규칙을 넣지 못한다.
+
+### 4.5 차단이 실제로 되는지 — 처음엔 잘못 검증했다
+
+규칙이 보이는 것과 막히는 것은 다르다. 처음에는 서버 안에서 자기 주소로 접속해 봤다.
+
+```
+ych@devbox:~$ hostname -I
+172.17.0.2
+ych@devbox:~$ timeout 5 bash -c 'echo > /dev/tcp/172.17.0.2/9999' ; echo "비허용 포트 9999 결과: $?"
+bash: connect: Connection refused
+bash: line 1: /dev/tcp/172.17.0.2/9999: Connection refused
+비허용 포트 9999 결과: 1
+```
+
+막힌 것처럼 보이지만 이건 방화벽이 한 일이 아니다. 자기 자신의 주소로 보낸 패킷은 커널이
+`lo`(루프백)로 돌리는데, UFW는 `lo`로 들어온 패킷을 조건 없이 통과시킨다
+(`ufw-before-input` 맨 앞에 `-i lo -j ACCEPT`가 있다). 즉 위의 `Connection refused`는
+**9999번을 듣는 프로그램이 없어서** 커널이 되돌려 준 응답이지 차단이 아니다.
+
+제대로 보려면 밖에서 들어오는 패킷이어야 한다. 같은 도커 네트워크에 임시 컨테이너를 하나
+띄워 실습 서버의 주소로 두드려 봤다.
+
+```
+$ docker run --rm --name fwtest ubuntu:22.04 bash -c '...포트별 접속 시도...'
+port 20022  연결 성공                                 (0초)
+port 15034  Connection refused (커널이 RST 응답)     (0초)
+port 9999   응답 없음 - 5초 타임아웃 (패킷이 버려짐) (5초)
+port 22     응답 없음 - 5초 타임아웃 (패킷이 버려짐) (5초)
+```
+
+네 줄이 서로를 설명한다.
+
+- **20022** — 허용돼 있고 sshd가 듣고 있으니 연결된다.
+- **15034** — 허용돼 있지만 아직 애플리케이션을 띄우지 않았다. 방화벽은 통과했는데 받을
+  프로그램이 없어서 커널이 즉시 거절 응답을 보낸다. 그래서 `Connection refused`이고 0초다.
+- **9999, 22** — 허용 목록에 없어서 패킷이 조용히 버려진다. 거절 응답조차 오지 않으니
+  5초를 꽉 기다리다 타임아웃된다.
+
+**즉시 거절되는 것과 응답 없이 멈추는 것의 차이가 차단의 증거다.** 특히 22번이 타임아웃인 것은
+원래 열려 있던 SSH 포트가 지금은 막혔다는 뜻이다. 포트를 옮기고 방화벽을 켠 결과가 여기서 보인다.
