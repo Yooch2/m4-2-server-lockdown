@@ -781,6 +781,200 @@ agent-admin 읽기 가능
 
 ---
 
+## 8. 요구사항 6 — 애플리케이션 실행 점검
+
+미션과 함께 제공된 애플리케이션은 시작할 때 다섯 가지를 스스로 점검하고, 다섯 개가 모두
+통과해야 `Agent READY`를 출력하고 포트 15034를 연다. 앞의 요구사항 1~5가 제대로 걸렸는지를
+사람이 아니라 프로그램이 확인해 주는 셈이다.
+
+| 점검 단계 | 보는 것 | 대응하는 요구사항 |
+|---|---|---|
+| `[1/5]` 실행 계정 | root가 아닌 계정으로 실행됐는지 | 요구사항 6 (일반 계정 실행) |
+| `[2/5]` 환경 변수 | `AGENT_HOME`·`AGENT_PORT`·`AGENT_UPLOAD_DIR`·`AGENT_KEY_PATH` 4종 | 요구사항 5 |
+| `[3/5]` 필수 파일 | 키 파일(`secret.key`)이 있고 내용이 맞는지 | 요구사항 5 |
+| `[4/5]` 포트 | 15034를 쓸 수 있는지 | 요구사항 5 (포트 고정), 요구사항 2 (허용 규칙) |
+| `[5/5]` 로그 디렉토리 | `/var/log/agent-app`에 쓸 수 있는지 | 요구사항 4 |
+
+### 8.1 실행 파일 배치
+
+제공 자료에는 실행 파일이 두 종(`agent-app-linux-x86`, `agent-app-linux-arm64`) 들어 있다.
+이 서버는 `uname -m`이 `aarch64`이므로 arm64 쪽을 골랐다. 호스트에서 컨테이너 안
+`$AGENT_HOME` 바로 아래로 넣은 뒤(`docker cp`), 서버 안에서 소유자와 권한을 맞췄다.
+
+```
+ych@devbox:~$ sudo -v
+[sudo] password for ych:
+ych@devbox:~$ uname -m
+aarch64
+ych@devbox:~$ sudo ls -l /home/agent-admin/agent-app/
+total 7372
+-rw-r--r--  1 root        root         7537848 Dec 31  2024 agent-app-linux-arm64
+drwxrws---  2 agent-admin agent-core      4096 Dec 15 21:58 api_keys
+drwxrws---+ 2 agent-admin agent-common    4096 Dec 15 22:01 upload_files
+ych@devbox:~$ sudo chown agent-admin:agent-common /home/agent-admin/agent-app/agent-app-linux-arm64
+ych@devbox:~$ sudo chmod 750 /home/agent-admin/agent-app/agent-app-linux-arm64
+ych@devbox:~$ sudo ls -l /home/agent-admin/agent-app/agent-app-linux-arm64
+-rwxr-x--- 1 agent-admin agent-common 7537848 Dec 31  2024 /home/agent-admin/agent-app/agent-app-linux-arm64
+```
+
+권한을 `750`으로 준 이유는 이 파일도 다른 디렉토리와 같은 기준을 따르게 하려는 것이다.
+소유자(`agent-admin`)만 실행하고, 공용 그룹(`agent-common`)은 읽기와 실행까지, 그 밖은
+아무것도 못 한다. 기타 권한을 0으로 두면 역할 그룹 밖의 계정(`ych` 등)은 파일 존재는 알아도
+실행할 수 없다.
+
+### 8.2 `agent-admin` 계정으로 실행 — 5단계 통과
+
+`ych`에서 `sudo -u agent-admin -i`로 전환했다. `-i`를 붙여 로그인 셸로 들어가야 7.2절에서
+`~/.profile`에 넣어 둔 `. ~/.agent_env`가 읽혀 환경 변수 4종이 서는다. 실행은 백그라운드(`&`)로
+걸어 같은 화면에서 프로세스 목록과 리슨 상태까지 확인했다.
+
+```
+ych@devbox:~$ sudo -v
+[sudo] password for ych:
+ych@devbox:~$ sudo -u agent-admin -i
+agent-admin@devbox:~$ whoami
+agent-admin
+agent-admin@devbox:~$ printenv | grep ^AGENT_
+AGENT_UPLOAD_DIR=/home/agent-admin/agent-app/upload_files
+AGENT_PORT=15034
+AGENT_KEY_PATH=/home/agent-admin/agent-app/api_keys
+AGENT_HOME=/home/agent-admin/agent-app
+agent-admin@devbox:~$ cd $AGENT_HOME
+agent-admin@devbox:~/agent-app$ ./agent-app-linux-arm64 &
+[1] 5158
+agent-admin@devbox:~/agent-app$ >>> Starting Agent Boot Sequence...
+[1/5] Checking User Account               [OK]
+   ... Running as service user 'agent-admin' (uid=1003)
+[2/5] Verifying Environment Variables     [OK]
+   ... All required Envs correct
+[3/5] Checking Required Files             [OK]
+   ... Verified 'secret.key' with correct key string.
+[4/5] Checking Port Availability          [OK]
+   ... Port 15034 is available.
+[5/5] Verifying Log Permission            [OK]
+   ... Log directory is writable: /var/log/agent-app
+------------------------------------------------------------
+All Boot Checks Passed!
+Agent READY
+2026-12-16 05:40:48,932 [INFO] [SafetyGuard] Process priority lowered (nice=10).
+2026-12-16 05:40:48,932 [INFO] Agent listening at port 15034
+2026-12-16 05:40:48,932 [INFO] === Agent Worker Started ===
+2026-12-16 05:40:48,932 [INFO]    > Cycle: 0 -> 256MB/Lv10 -> 0
+2026-12-16 05:40:48,932 [INFO] --- Step Info: Mode=UP, CPU Lv=1, Mem=0MB ---
+2026-12-16 05:40:48,934 [INFO] [Memory] Increasing... (+25 MB) Total: 25 MB
+2026-12-16 05:40:48,934 [INFO] [CPU] Occupy core for 1s (Level 1)
+2026-12-16 05:40:50,935 [INFO] --- Step Info: Mode=UP, CPU Lv=2, Mem=25MB ---
+2026-12-16 05:40:50,941 [INFO] [Memory] Increasing... (+25 MB) Total: 50 MB
+2026-12-16 05:40:50,942 [INFO] [CPU] Occupy core for 2s (Level 2)
+2026-12-16 05:40:53,948 [INFO] --- Step Info: Mode=UP, CPU Lv=3, Mem=50MB ---
+2026-12-16 05:40:53,954 [INFO] [Memory] Increasing... (+25 MB) Total: 75 MB
+2026-12-16 05:40:53,954 [INFO] [CPU] Occupy core for 3s (Level 3)
+```
+
+`Agent READY` 다음부터는 애플리케이션이 일을 시작하면서 찍는 로그다. 2초 간격으로 계속
+나오기 때문에 아래 명령들의 프롬프트 사이에 섞여 들어온다. 백그라운드로 돌린 프로그램의
+출력이 같은 터미널로 오는 것이라, 중간에 명령 줄이 프롬프트 없이 단독으로 보이는 자리가 있다.
+
+### 8.3 프로세스 둘과 리슨 상태
+
+```
+ps -u agent-admin -o pid,ppid,stat,cmd
+    PID    PPID STAT CMD
+   5147    5146 S    -bash
+   5158    5147 S    ./agent-app-linux-arm64
+   5159    5158 SN   ./agent-app-linux-arm64
+   5160    5147 R+   ps -u agent-admin -o pid,ppid,stat,cmd
+agent-admin@devbox:~/agent-app$ ss -tln | grep -E "State|15034"
+State  Recv-Q Send-Q Local Address:Port  Peer Address:PortProcess
+LISTEN 0      1            0.0.0.0:15034      0.0.0.0:*
+```
+
+애플리케이션 줄은 `5158`과 `5159` 둘이다. `5158`이 본 프로세스이고 `5159`는 그 자식(`PPID`가
+5158)인 작업 프로세스로, 상태 문자가 `SN`인 것은 `N`(낮은 우선순위)이 붙었다는 뜻이다.
+실행 직후 로그에 나온 `[SafetyGuard] Process priority lowered (nice=10)`과 맞는다.
+
+나머지 두 줄은 애플리케이션이 아니다. `-bash`는 `sudo -u agent-admin -i`로 들어간 로그인 셸,
+`ps` 자신은 방금 친 명령이다. 둘 다 같은 계정 소유라 목록에 함께 잡히므로 애플리케이션 줄만
+센다. 반대로 `-u agent-admin`을 빼고 전체를 세면 `sudo` 프로세스(root 소유)까지 걸려서
+"둘"이라는 숫자 자체가 흔들린다.
+
+포트는 `0.0.0.0:15034`로 리슨한다. 특정 주소가 아니라 `0.0.0.0`이므로 루프백뿐 아니라 바깥
+인터페이스로 들어오는 연결도 받는다. 이 포트를 4.2절에서 방화벽에 열어 뒀고, 보너스 기록
+(`bonus.md`)에서 규칙을 뺐을 때 바깥에서 타임아웃이 나는 것으로 그 규칙이 실제로 작동함을
+확인했다.
+
+확인이 끝난 뒤 작업을 멈췄다. 본 프로세스를 끝내면 자식까지 함께 사라진다.
+
+```
+kill %1
+agent-admin@devbox:~/agent-app$ ps -u agent-admin -o pid,ppid,stat,cmd
+    PID    PPID STAT CMD
+   5147    5146 S    -bash
+   5163    5147 R+   ps -u agent-admin -o pid,ppid,stat,cmd
+[1]+  Terminated              ./agent-app-linux-arm64
+agent-admin@devbox:~/agent-app$ exit
+logout
+```
+
+### 8.4 점검이 멈추는 화면 — 어느 요구사항을 다시 볼지 알려 준다
+
+통과 화면만 보면 다섯 단계가 무엇을 보는지 알기 어려워서, 일부러 두 가지를 깨뜨려 봤다.
+
+**포트가 이미 쓰이는 경우 — `[4/5]`에서 멈춘다.** 애플리케이션을 하나 띄워 둔 채로 같은 것을
+한 번 더 실행했다.
+
+```
+agent-admin@devbox:~/agent-app$ ./agent-app-linux-arm64 > /dev/null 2>&1 &
+[1] 5189
+agent-admin@devbox:~/agent-app$ ./agent-app-linux-arm64
+>>> Starting Agent Boot Sequence...
+[1/5] Checking User Account               [OK]
+   ... Running as service user 'agent-admin' (uid=1003)
+[2/5] Verifying Environment Variables     [OK]
+   ... All required Envs correct
+[3/5] Checking Required Files             [OK]
+   ... Verified 'secret.key' with correct key string.
+[4/5] Checking Port Availability          [FAIL]
+   >>> Port 15034 is already in use.
+[5/5] Verifying Log Permission            [FAIL]
+   >>> Skipped due to previous critical failure.
+--------------------------------------------------
+System Boot Failed. Process Terminated.
+```
+
+4단계에서 걸리면 5단계는 검사하지 않고 `Skipped due to previous critical failure.`로 넘어간다.
+즉 `[FAIL]`이 두 줄이어도 원인은 처음 걸린 한 곳이다. 멈춘 단계가 4번이면 포트를 보라는
+뜻이므로, 이미 떠 있는 프로세스가 있는지(`ss -tln`, `ps`) 또는 `AGENT_PORT` 값이 다른 서비스와
+겹치지 않는지를 확인하면 된다.
+
+**root로 실행한 경우 — `[1/5]`에서 멈춘다.**
+
+```
+ych@devbox:~$ sudo /home/agent-admin/agent-app/agent-app-linux-arm64
+>>> Starting Agent Boot Sequence...
+[1/5] Checking User Account               [FAIL]
+   >>> Error: Running as 'root' is forbidden.
+[2/5] Verifying Environment Variables     [FAIL]
+   >>> Skipped due to previous critical failure.
+[3/5] Checking Required Files             [FAIL]
+   >>> Skipped due to previous critical failure.
+[4/5] Checking Port Availability          [FAIL]
+   >>> Skipped due to previous critical failure.
+[5/5] Verifying Log Permission            [FAIL]
+   >>> Skipped due to previous critical failure.
+--------------------------------------------------
+System Boot Failed. Process Terminated.
+```
+
+애플리케이션 쪽에서 root 실행을 막아 둔 것이다. 이 미션에서 SSH의 root 원격 로그인을 끈 것과
+방향이 같다 — 권한이 가장 큰 계정으로 평소 작업을 하지 않는다는 원칙이 서버 설정과
+애플리케이션 양쪽에 걸려 있다.
+
+정리하면 멈춘 단계가 돌아가 볼 자리를 가리킨다. 1번은 실행 계정, 2·3번은 요구사항 5(환경
+변수와 키 파일), 4번은 포트, 5번은 요구사항 4(로그 디렉토리 권한)다.
+
+---
+
 ## 9. 선택과 판단의 이유
 
 미션이 직접 작성하라고 한 세 가지를 한곳에 모았다. 평가 때 설명해야 하는 항목도 함께 적는다.
