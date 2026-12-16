@@ -142,8 +142,8 @@ ych@devbox:~$ sudo /usr/sbin/sshd
 ych@devbox:~$ pgrep -a sshd
 3971 sshd: /usr/sbin/sshd [listener] 0 of 10-100 startups
 ych@devbox:~$ ss -tlnH
-LISTEN          0        128             0.0.0.0:22          0.0.0.0:*
-LISTEN          0        128                [::]:22             [::]:*
+LISTEN          0                128                        0.0.0.0:22                     0.0.0.0:*
+LISTEN          0                128                           [::]:22                        [::]:*
 ```
 
 `sshd -T`가 `Missing privilege separation directory: /run/sshd`로 먼저 걸렸다. 컨테이너는
@@ -176,8 +176,8 @@ ych@devbox:~$ cat /run/sshd.pid
 ych@devbox:~$ sudo kill $(cat /run/sshd.pid)
 ych@devbox:~$ sudo /usr/sbin/sshd
 ych@devbox:~$ ss -tlnH
-LISTEN          0        128           0.0.0.0:20022        0.0.0.0:*
-LISTEN          0        128              [::]:20022           [::]:*
+LISTEN          0               128                      0.0.0.0:20022                     0.0.0.0:*
+LISTEN          0               128                         [::]:20022                        [::]:*
 ych@devbox:~$ echo "22번으로 열어 둔 이 접속은 아직 살아 있다"
 22번으로 열어 둔 이 접속은 아직 살아 있다
 ych@devbox:~$ ssh -p 20022 ych@localhost
@@ -358,12 +358,26 @@ bash: line 1: /dev/tcp/172.17.0.2/9999: Connection refused
 띄워 실습 서버의 주소로 두드려 봤다.
 
 ```
-$ docker run --rm --name fwtest ubuntu:22.04 bash -c '...포트별 접속 시도...'
-port 20022  연결 성공                                 (0초)
-port 15034  Connection refused (커널이 RST 응답)     (0초)
+$ docker run --rm --name fwtest ubuntu:22.04 bash -c '
+    for p in 20022 15034 9999 22; do
+      s=$(date +%s)
+      timeout 5 bash -c "echo > /dev/tcp/172.17.0.2/$p" 2>/dev/null; r=$?
+      e=$(( $(date +%s) - s ))
+      case $r in
+        0)   m="연결 성공" ;;
+        124) m="응답 없음 - 5초 타임아웃 (패킷이 버려짐)" ;;
+        *)   m="Connection refused (커널이 RST 응답)" ;;
+      esac
+      printf "port %-6s %-37s (%d초)\n" $p "$m" $e
+    done'
+port 20022  연결 성공                         (0초)
+port 15034  Connection refused (커널이 RST 응답) (0초)
 port 9999   응답 없음 - 5초 타임아웃 (패킷이 버려짐) (5초)
 port 22     응답 없음 - 5초 타임아웃 (패킷이 버려짐) (5초)
 ```
+
+`172.17.0.2`는 실습 서버 컨테이너의 주소이고(`hostname -I`로 확인), 종료 코드로 셋을
+구분한다. `0`이면 연결, `124`는 `timeout`이 끊은 것(응답 없음), 그 밖은 즉시 거절이다.
 
 네 줄이 서로를 설명한다.
 
@@ -526,10 +540,16 @@ drwxrws--- 2 agent-admin agent-core 4096 Dec 15 21:53 /var/log/agent-app
 ### 6.3 세 디렉토리의 권한 구분
 
 ```
-ych@devbox:~$ sudo ls -ld $AH/upload_files $AH/api_keys
-drwxrws--- 2 agent-admin agent-core   4096 Dec 15 21:53 /home/agent-admin/agent-app/api_keys
-drwxrws--- 2 agent-admin agent-common 4096 Dec 15 21:53 /home/agent-admin/agent-app/upload_files
+ych@devbox:~$ AH=/home/agent-admin/agent-app
+ych@devbox:~$ sudo ls -ld $AH $AH/upload_files $AH/api_keys /var/log/agent-app
+drwxr-x---  4 agent-admin agent-common 4096 Dec 16 05:38 /home/agent-admin/agent-app
+drwxrws---  2 agent-admin agent-core   4096 Dec 15 21:58 /home/agent-admin/agent-app/api_keys
+drwxrws---+ 2 agent-admin agent-common 4096 Dec 15 22:01 /home/agent-admin/agent-app/upload_files
+drwxrws---  2 agent-admin agent-core   4096 Dec 16 05:38 /var/log/agent-app
 ```
+
+(시각이 서로 다른 것은 이 목록을 요구사항 6까지 끝낸 뒤 다시 뽑았기 때문이다. 기준
+디렉토리는 실행 파일을 넣으면서, 로그 디렉토리는 애플리케이션이 로그를 쓰면서 갱신됐다.)
 
 | 디렉토리 | 소유자:그룹 | 권한 | 누가 쓸 수 있나 |
 |---|---|---|---|
