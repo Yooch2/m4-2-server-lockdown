@@ -1055,3 +1055,113 @@ System Boot Failed. Process Terminated.
 3. **설정 누락을 실행 전에 잡을 수 없다.** 이 애플리케이션은 시작할 때 환경 변수 4종이
    설정됐는지 스스로 점검하고, 빠져 있으면 거기서 멈춘다. 값을 실행 명령에 직접 적는 방식이면
    "변수가 비었다"는 점검이 성립하지 않아서, 앱이 뜬 뒤 엉뚱한 경로를 읽는 것을 나중에야 알게 된다.
+
+---
+
+## 10. 점검 체크리스트
+
+미션이 "체크리스트로 확인하는 결과물"로 열거한 항목이 이 문서에 들어 있는지 확인하는 표다.
+세 열은 **항목 / 확인 명령어 / 결과**이고, 결과 칸에는 통과라고 적은 근거가 된 출력과 그
+출력이 실린 절 번호를 함께 적었다. 모든 항목의 출력은 이 문서 본문에 원문 그대로 있다.
+
+### 10.1 접속 보안 — 요구사항 1
+
+| 항목 | 확인 명령어 | 결과 |
+|---|---|---|
+| SSH 포트가 20022로 설정됐다 | `sudo sshd -T \| grep -E "^port\|^permitrootlogin"` | 통과 — `port 20022` (3.3절) |
+| 설정 파일을 백업해 뒀다 | `ls -l /etc/ssh/sshd_config /etc/ssh/sshd_config.bak.20261216` | 통과 — 원본과 같은 크기·시각의 백업 1개 (3.1절) |
+| 설정 파일 문법에 문제가 없다 | `sudo sshd -t && echo "문법 검사 통과"` | 통과 — `문법 검사 통과` (3.2절) |
+| 20022 포트가 실제로 리슨 중이다 | `ss -tlnH \| grep 20022` | 통과 — `0.0.0.0:20022`와 `[::]:20022` 두 줄 (3.3절) |
+| 22번 포트는 더 이상 리슨하지 않는다 | `ss -tlnH` | 통과 — 목록에 22번이 없다 (3.2절) |
+| root 원격 로그인이 차단됐다 (설정값) | `sudo sshd -T \| grep ^permitrootlogin` | 통과 — `permitrootlogin no` (3.3절) |
+| root 원격 로그인이 차단됐다 (실제 시도) | `ssh -p 20022 -o PreferredAuthentications=password -o NumberOfPasswordPrompts=1 root@localhost` | 통과 — `Permission denied (publickey,password).`, 종료 코드 255 (3.4절) |
+| 포트를 바꾸는 동안 접속이 끊기지 않았다 | 22번으로 접속한 `pts/1`에서 `tty`·`echo` 계속 실행 | 통과 — 포트 변경·sshd 재시작 후에도 같은 세션에서 명령이 실행됨 (3.2절) |
+
+### 10.2 방화벽 정책 — 요구사항 2
+
+| 항목 | 확인 명령어 | 결과 |
+|---|---|---|
+| 방화벽이 활성 상태다 | `sudo ufw status verbose` | 통과 — `Status: active` (4.3절) |
+| 들어오는 연결의 기본 정책이 차단이다 | `sudo ufw status verbose` | 통과 — `Default: deny (incoming), allow (outgoing), deny (routed)` (4.3절) |
+| 허용한 포트가 20022/tcp와 15034/tcp 둘뿐이다 | `sudo ufw status verbose` | 통과 — 네 줄이지만 포트는 두 개 (`(v6)` 두 줄은 같은 포트의 IPv6) (4.3절) |
+| 규칙이 커널에 실제로 들어갔다 | `sudo iptables -S ufw-user-input` | 통과 — `--dport 20022 -j ACCEPT`, `--dport 15034 -j ACCEPT` 두 줄만 (4.4절) |
+| 허용하지 않은 포트는 바깥에서 막힌다 | 다른 컨테이너에서 `timeout 5 bash -c 'echo > /dev/tcp/172.17.0.2/9999'` | 통과 — 5초 타임아웃(종료 코드 124), 22번도 같은 결과 (4.5절) |
+| 허용한 포트는 바깥에서 들어온다 | 같은 방식으로 20022·15034 | 통과 — 20022 연결 성공, 15034는 즉시 refused(리스너 없을 때) (4.5절) |
+
+### 10.3 계정과 그룹 — 요구사항 3
+
+| 항목 | 확인 명령어 | 결과 |
+|---|---|---|
+| 역할 계정 3개가 있다 | `id agent-admin`, `id agent-dev`, `id agent-test` | 통과 — uid 1003·1004·1005 (5.1절) |
+| 공용 그룹에 세 계정이 모두 속한다 | `getent group agent-common agent-core` | 통과 — `agent-common:x:1004:agent-admin,agent-dev,agent-test` (5.1절) |
+| **`agent-admin`이 핵심 그룹에 속한다** | `id agent-admin` | 통과 — `groups=...,1004(agent-common),1005(agent-core)` (5.1절) |
+| 핵심 그룹은 관리자·개발자 둘뿐이다 | `getent group agent-core` | 통과 — `agent-core:x:1005:agent-admin,agent-dev` (`agent-test` 없음) (5.1절) |
+| sudoers 규칙을 별도 파일로 뒀고 권한이 맞다 | `ls -l /etc/sudoers.d/agent-admin` | 통과 — `-r--r----- 1 root root` (0440) (5.2절) |
+| sudoers 문법 검사를 통과했다 | `sudo visudo -cf /etc/sudoers.d/agent-admin`, `sudo visudo -cf /etc/sudoers` | 통과 — 둘 다 `parsed OK` (5.2절) |
+| 허용한 명령만 암호 없이 실행된다 | `sudo -u agent-admin sudo -n ufw status` | 통과 — 상태 출력됨 (5.3절) |
+| 허용 범위 밖은 거부된다 | `sudo -u agent-admin sudo -n ufw status verbose`, `... ufw disable` | 통과 — 둘 다 `sudo: a password is required` (5.3절) |
+
+### 10.4 디렉토리 권한과 접근 제어 목록 — 요구사항 4
+
+| 항목 | 확인 명령어 | 결과 |
+|---|---|---|
+| 기준 디렉토리와 하위 디렉토리 3개를 만들었다 | `ls -ld /home/agent-admin $AH`, `ls -ld $AH/upload_files $AH/api_keys /var/log/agent-app` | 통과 — 네 디렉토리 모두 존재 (6.1절) |
+| 공용 자료 디렉토리를 공용 그룹에 열었다 | `ls -ld $AH/upload_files` | 통과 — `drwxrws---+ agent-admin agent-common` (6.1절) |
+| **공용 자료 디렉토리 접근이 허용된다** | `sudo -u agent-dev ls -l $AH/upload_files`, `sudo -u agent-dev touch $AH/upload_files/dev-note.txt` | 통과 — 목록 조회·파일 생성 모두 성공 (6.5절) |
+| **키 파일 디렉토리가 핵심 그룹으로 제한됐다** | `sudo ls -ld $AH/api_keys` | 통과 — `drwxrws--- agent-admin agent-core` (6.1·6.3절) |
+| **로그 디렉토리가 핵심 그룹으로 제한됐다** | `ls -ld /var/log/agent-app` | 통과 — `drwxrws--- agent-admin agent-core` (6.1·6.3절) |
+| **핵심 그룹 밖 계정이 키 파일 디렉토리에서 거부된다** | `sudo -u agent-test ls -l $AH/api_keys` | 통과 — `Permission denied` (6.5절) |
+| **핵심 그룹 밖 계정이 로그 디렉토리에서 거부된다** | `sudo -u agent-test ls -l /var/log/agent-app` | 통과 — `Permission denied` (6.5절) |
+| 핵심 그룹 계정은 로그 디렉토리에 쓸 수 있다 | `sudo -u agent-dev touch /var/log/agent-app/dev.log` | 통과 — 생성됨, 그룹이 `agent-core`로 상속 (6.5절) |
+| **공용 자료 디렉토리에 계정별 접근 제어 목록을 걸었다** | `sudo setfacl -m u:agent-test:r-x $AH/upload_files`, `sudo setfacl -m d:u:agent-test:r-x $AH/upload_files` | 통과 — 설정 명령과 이후 `getfacl` 출력 둘 다 수록 (6.4절) |
+| 접근 제어 목록이 실제로 적용됐다 | `sudo getfacl $AH/upload_files` | 통과 — `user:agent-test:r-x`와 `default:user:agent-test:r-x` (6.4절) |
+| 접근 제어 목록이 걸린 것이 목록에 표시된다 | `sudo ls -ld $AH/upload_files` | 통과 — 권한 문자열 끝에 `+` (6.4절) |
+| 테스터는 읽기만 되고 쓰기는 막힌다 | `sudo -u agent-test ls -l $AH/upload_files`, `sudo -u agent-test touch $AH/upload_files/test-note.txt` | 통과 — 조회는 성공, 생성은 `Permission denied` (6.5절) |
+| 기본 항목이 새로 만든 파일에 상속된다 | `sudo getfacl --omit-header $AH/upload_files/dev-note.txt` | 통과 — `user:agent-test:r-x #effective:r--`가 자동으로 붙음 (6.5절) |
+
+### 10.5 환경 변수와 키 파일 — 요구사항 5
+
+| 항목 | 확인 명령어 | 결과 |
+|---|---|---|
+| 환경 변수 4종이 로그인 셸에서 읽힌다 | `sudo -u agent-admin bash -lc 'env \| grep ^AGENT_'` | 통과 — `AGENT_HOME`·`AGENT_PORT`·`AGENT_UPLOAD_DIR`·`AGENT_KEY_PATH` (7.2절) |
+| 대화형 셸에서도 읽힌다 | `sudo -u agent-admin bash -ic 'env \| grep ^AGENT_'` | 통과 — 같은 4종 (7.2절) |
+| 경로를 절대 경로로 고정했다 | `sudo -u agent-admin cat /home/agent-admin/.agent_env` | 통과 — 네 값 모두 `/`로 시작 (7.1절) |
+| 포트를 환경 변수로 고정했다 | 같은 명령 | 통과 — `AGENT_PORT=15034`, 방화벽에 연 포트와 같은 값 (7.1·4.3절) |
+| 키 파일 권한이 핵심 그룹까지로 좁혀졌다 | `sudo ls -l $AH/api_keys/secret.key` | 통과 — `-rw-r----- agent-admin agent-core` (7.3절) |
+| 핵심 그룹 밖 계정은 키 파일을 못 읽는다 | `sudo -u agent-test cat $AH/api_keys/secret.key` | 통과 — `Permission denied` (7.4절) |
+| 핵심 그룹 계정은 읽을 수 있다 | `sudo -u agent-dev wc -c $AH/api_keys/secret.key`, `sudo -u agent-admin test -r ...` | 통과 — 크기 출력, 읽기 가능 (7.4절) |
+| 키 값이 기록에 남지 않았다 | 키 파일 내용을 표준 입력으로 넘긴 `git grep -I -F -f -`로 커밋 히스토리 전체 검색 | 통과 — 0건. 입력도 `read -rs`로 받아 화면과 세션 로그에 안 남음 (7.3·9.3절) |
+
+### 10.6 애플리케이션 실행 점검 — 요구사항 6 (완료 조건 ①)
+
+| 항목 | 확인 명령어 | 결과 |
+|---|---|---|
+| 아키텍처에 맞는 실행 파일을 골랐다 | `uname -m` | 통과 — `aarch64` → `agent-app-linux-arm64` (8.1절) |
+| 실행 파일을 `$AGENT_HOME` 바로 아래 뒀다 | `sudo ls -l /home/agent-admin/agent-app/agent-app-linux-arm64` | 통과 — `-rwxr-x--- agent-admin agent-common` (8.1절) |
+| **일반 계정으로 실행했다** | `sudo -u agent-admin -i` 후 `whoami`, 앱의 `[1/5]` | 통과 — `agent-admin`, `running as service user 'agent-admin' (uid=1003)` (8.2절) |
+| 환경 변수 4종을 넘겨 실행했다 | `printenv \| grep ^AGENT_` 후 `./agent-app-linux-arm64 &` | 통과 — 4종 확인 후 실행, 앱의 `[2/5] [OK]` (8.2절) |
+| **점검 5단계를 모두 통과했다** | 같은 화면 | 통과 — `[1/5]`~`[5/5]` 전부 `[OK]`, `All Boot Checks Passed!` (8.2절) |
+| **마지막에 `Agent READY`가 출력된다** | 같은 화면 | 통과 — `Agent READY` (8.2절) |
+| **지정 포트가 리슨 상태다** | `ss -tln \| grep -E "State\|15034"` | 통과 — `LISTEN 0 1 0.0.0.0:15034` (8.3절) |
+| **프로세스가 둘(본 프로세스와 작업 프로세스)로 보인다** | `ps -u agent-admin -o pid,ppid,stat,cmd` | 통과 — pid 5158(본), 5159(자식, `SN`) 두 줄. 나머지 두 줄은 로그인 셸과 `ps` 자신 (8.3절) |
+| 점검이 멈추면 어느 요구사항인지 드러난다 | 포트 점유 상태에서 재실행 / root로 실행 | 통과 — `[4/5] [FAIL] Port 15034 is already in use.` / `[1/5] [FAIL] Running as 'root' is forbidden.` (8.4절) |
+
+### 10.7 문서 요건 — 요구사항 7
+
+| 항목 | 확인 명령어 | 결과 |
+|---|---|---|
+| 작업 순서를 실제 수행 차례대로 적었다 | 이 문서 1절 | 통과 — 9행 표, 각 행에 그 순서인 이유 포함 |
+| 되돌리기 절차를 설정 변경 전에 적어 뒀다 | 이 문서 2절 | 통과 — 비상 접근 수단 + 11행 되돌리기 표 + SSH 포트 되돌리기 6단계 |
+| 항목마다 확인 명령어를 함께 적었다 | 이 문서 3~8절, 그리고 이 표 | 통과 — 모든 확인 출력이 명령 프롬프트와 함께 수록 |
+| 방화벽 도구를 선택한 이유를 직접 작성했다 | 이 문서 9.1절 | 통과 |
+| 경로를 절대 경로로 적은 이유를 직접 작성했다 | 이 문서 9.2절 | 통과 |
+| 키 값을 기록에서 제외한 이유를 직접 작성했다 | 이 문서 9.3절 | 통과 |
+| 명령과 출력을 스크린샷이 아닌 텍스트로 실었다 | 저장소에 이미지 파일 0개 | 통과 — `docs/`와 루트에 `.png`·`.jpg` 없음 |
+| 키·암호·키 파일을 저장소에 넣지 않았다 | 커밋 히스토리 전체를 키 값·암호 문자열로 검색 | 통과 — 0건, `secret.key` 파일 자체도 저장소에 없음 |
+| 보너스 과제를 수행했다 | `docs/bonus.md` | 통과 — 방화벽 규칙 2개와 접근 제어 목록 항목을 되돌렸다 재적용, 비교 표 수록 |
+
+### 10.8 전체 결과
+
+위 표의 항목 **61개 전부 통과**다. 미션이 완료 조건으로 지목한 두 가지 중 ①은 10.6절
+(점검 5단계 통과 + `Agent READY` + `0.0.0.0:15034` 리슨)에서, ②는 이 표 전체가 통과인
+것으로 확인했다.
